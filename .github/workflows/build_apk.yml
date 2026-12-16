@@ -1,0 +1,519 @@
+name: Build Meta Quest APK
+
+on:
+  push:
+    branches: [ "main", "master" ]
+  workflow_dispatch:
+
+jobs:
+  build-apk:
+    runs-on: ubuntu-latest
+    container:
+      image: barichello/godot-ci:4.3
+    steps:
+      - name: Generate Project Config
+        run: |
+          cat << 'EOF' > project.godot
+          ; Engine configuration file.
+          config_version=5
+          [application]
+          config/name="Spider-Man: No Way Home VR"
+          run/main_scene="res://main.tscn"
+          config/features=PackedStringArray("4.3", "Mobile")
+          [rendering]
+          renderer/rendering_method="mobile"
+          textures/vram_compression/import_etc2_astc=true
+          [xr]
+          openxr/enabled=true
+          shaders/enabled=true
+          EOF
+
+          cat << 'EOF' > export_presets.cfg
+          [preset.0]
+          name="Meta Quest APK"
+          platform="Android"
+          runnable=true
+          export_filter="all_resources"
+          export_path="build/SpiderMan_NoWayHome_VR.apk"
+          [preset.0.options]
+          gradle_build/use_gradle_build=false
+          architectures/armeabi-v7a=false
+          architectures/arm64-v8a=true
+          package/unique_name="com.spidermanvr.nowayhome"
+          package/name="Spider-Man No Way Home VR"
+          package/signed=true
+          xr_features/xr_mode=1
+          EOF
+
+          cat << 'EOF' > main.tscn
+          [gd_scene load_steps=2 format=3 uid="uid://spiderman_nwh_main"]
+          [ext_resource type="Script" path="res://spiderman_vr.gd" id="1_script"]
+          [node name="Main" type="Node3D"]
+          script = ExtResource("1_script")
+          EOF
+
+      - name: Generate Spider-Man VR Game Script
+        run: |
+          cat << 'EOF' > spiderman_vr.gd
+          extends Node3D
+
+          var xr_interface: XRInterface
+          var player_rig: XROrigin3D
+          var head_cam: XRCamera3D
+          var left_ctrl: XRController3D
+          var right_ctrl: XRController3D
+          var vr_active := false
+
+          var player_vel := Vector3.ZERO
+          var gravity := -22.0
+          var player_mass := 76.0
+          var grounded := false
+          var on_wall := false
+          var wall_normal := Vector3.ZERO
+          var game_mode := "ROOM"
+          var story_completed := false
+
+          var suits := [
+          	{"name": "BLACK & RED SUIT (BASE)", "hand": Color(0.8, 0.09, 0.13), "cuff": Color(0.09, 0.09, 0.11), "web": Color.WHITE, "boost": 34.0},
+          	{"name": "INTEGRATED SUIT", "hand": Color(0.85, 0.11, 0.15), "cuff": Color(0.95, 0.8, 0.15), "web": Color.WHITE, "boost": 38.0},
+          	{"name": "BLACK & GOLD SUIT", "hand": Color(0.1, 0.1, 0.12), "cuff": Color(0.95, 0.8, 0.15), "web": Color(1.0, 0.92, 0.2), "boost": 44.0}
+          ]
+          var suit_idx := 0
+          var haptic_strength := 1.0
+
+          var web_active := {"left": false, "right": false}
+          var grapple_point := {"left": Vector3.ZERO, "right": Vector3.ZERO}
+          var rope_length := {"left": 0.0, "right": 0.0}
+          var web_meshes := {}
+          var reticles := {}
+          var hand_visuals := {}
+
+          var room_root: Node3D
+          var city_root: Node3D
+          var btn_story: StaticBody3D
+          var btn_freeplay: StaticBody3D
+          var btn_settings: StaticBody3D
+          var hud_label: Label3D
+          var notice_label: Label3D
+
+          var current_story := 1
+          var story_targets := []
+          var story_score := 0
+          var story_goal := 4
+
+          func _ready() -> void:
+          	xr_interface = XRServer.find_interface("OpenXR")
+          	if xr_interface and xr_interface.initialize():
+          		DisplayServer.window_set_vsync_mode(DisplayServer.VSYNC_DISABLED)
+          		get_viewport().use_xr = true
+          		vr_active = true
+          	setup_xr_rig()
+          	build_peters_room()
+          	build_nyc_city()
+          	enter_peters_room()
+
+          func setup_xr_rig() -> void:
+          	player_rig = XROrigin3D.new()
+          	add_child(player_rig)
+          	head_cam = XRCamera3D.new()
+          	player_rig.add_child(head_cam)
+          	hud_label = Label3D.new()
+          	hud_label.position = Vector3(0, 0.22, -0.85)
+          	hud_label.pixel_size = 0.0012
+          	hud_label.font_size = 22
+          	head_cam.add_child(hud_label)
+          	notice_label = Label3D.new()
+          	notice_label.position = Vector3(0, -0.18, -0.85)
+          	notice_label.pixel_size = 0.0012
+          	notice_label.font_size = 20
+          	notice_label.modulate = Color.YELLOW
+          	head_cam.add_child(notice_label)
+          	left_ctrl = XRController3D.new()
+          	left_ctrl.tracker = &"left_hand"
+          	player_rig.add_child(left_ctrl)
+          	right_ctrl = XRController3D.new()
+          	right_ctrl.tracker = &"right_hand"
+          	player_rig.add_child(right_ctrl)
+          	for side in ["left", "right"]:
+          		var ctrl = left_ctrl if side == "left" else right_ctrl
+          		hand_visuals[side] = create_spider_hand(ctrl, side == "left")
+          		var ret = MeshInstance3D.new()
+          		var sm = SphereMesh.new()
+          		sm.radius = 0.08
+          		sm.height = 0.16
+          		ret.mesh = sm
+          		var rmat = StandardMaterial3D.new()
+          		rmat.albedo_color = Color.CYAN
+          		rmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+          		ret.material_override = rmat
+          		ret.visible = false
+          		add_child(ret)
+          		reticles[side] = ret
+          		var wm = MeshInstance3D.new()
+          		var cm = CylinderMesh.new()
+          		cm.top_radius = 0.012
+          		cm.bottom_radius = 0.012
+          		cm.height = 1.0
+          		wm.mesh = cm
+          		var wmat = StandardMaterial3D.new()
+          		wmat.albedo_color = Color.WHITE
+          		wmat.shading_mode = BaseMaterial3D.SHADING_MODE_UNSHADED
+          		wm.material_override = wmat
+          		wm.visible = false
+          		add_child(wm)
+          		web_meshes[side] = wm
+          	left_ctrl.button_pressed.connect(func(b): _on_button_pressed("left", b))
+          	left_ctrl.button_released.connect(func(b): _on_button_released("left", b))
+          	right_ctrl.button_pressed.connect(func(b): _on_button_pressed("right", b))
+          	right_ctrl.button_released.connect(func(b): _on_button_released("right", b))
+
+          func create_spider_hand(parent_ctrl: XRController3D, is_left: bool) -> Dictionary:
+          	var root = Node3D.new()
+          	parent_ctrl.add_child(root)
+          	var suit = suits[suit_idx]
+          	var palm_mat = StandardMaterial3D.new()
+          	palm_mat.albedo_color = suit["hand"]
+          	var cuff_mat = StandardMaterial3D.new()
+          	cuff_mat.albedo_color = suit["cuff"]
+          	var palm = MeshInstance3D.new()
+          	var pm = BoxMesh.new()
+          	pm.size = Vector3(0.075, 0.032, 0.085)
+          	palm.mesh = pm
+          	palm.material_override = palm_mat
+          	root.add_child(palm)
+          	var cuff = MeshInstance3D.new()
+          	var cm = BoxMesh.new()
+          	cm.size = Vector3(0.068, 0.044, 0.065)
+          	cuff.mesh = cm
+          	cuff.position = Vector3(0, 0, 0.065)
+          	cuff.material_override = cuff_mat
+          	root.add_child(cuff)
+          	var flip = -1.0 if is_left else 1.0
+          	var fingers := {}
+          	var specs = [["index", -0.026 * flip, 0.068], ["middle", -0.008 * flip, 0.075], ["ring", 0.010 * flip, 0.070], ["pinky", 0.026 * flip, 0.056]]
+          	for s in specs:
+          		var piv = Node3D.new()
+          		piv.position = Vector3(s[1], 0.0, -0.042)
+          		root.add_child(piv)
+          		var fmesh = MeshInstance3D.new()
+          		var fb = BoxMesh.new()
+          		fb.size = Vector3(0.014, 0.015, s[2])
+          		fmesh.mesh = fb
+          		fmesh.position = Vector3(0, 0, -s[2] * 0.5)
+          		fmesh.material_override = palm_mat
+          		piv.add_child(fmesh)
+          		fingers[s[0]] = piv
+          	return {"palm_mat": palm_mat, "cuff_mat": cuff_mat, "fingers": fingers}
+
+          func pulse_haptic(side: String, amp: float, dur: float) -> void:
+          	if not vr_active or haptic_strength <= 0.0:
+          		return
+          	var ctrl = left_ctrl if side == "left" else right_ctrl
+          	if ctrl:
+          		ctrl.trigger_haptic_pulse("haptic", 0.0, amp * haptic_strength, dur, 0.0)
+
+          func build_peters_room() -> void:
+          	room_root = Node3D.new()
+          	add_child(room_root)
+          	add_box(room_root, Vector3(0, -0.1, 0), Vector3(8, 0.2, 8), Color(0.43, 0.28, 0.16))
+          	add_box(room_root, Vector3(0, 3.6, 0), Vector3(8, 0.2, 8), Color(0.82, 0.78, 0.68))
+          	add_box(room_root, Vector3(0, 1.8, -4.0), Vector3(8, 3.6, 0.2), Color(0.72, 0.65, 0.53))
+          	add_box(room_root, Vector3(0, 1.8, 4.0), Vector3(8, 3.6, 0.2), Color(0.72, 0.65, 0.53))
+          	add_box(room_root, Vector3(-4.0, 1.8, 0), Vector3(0.2, 3.6, 8), Color(0.68, 0.60, 0.49))
+          	add_box(room_root, Vector3(4.0, 1.8, 0), Vector3(0.2, 3.6, 8), Color(0.68, 0.60, 0.49))
+          	add_box(room_root, Vector3(-2.6, 0.35, -1.8), Vector3(2.0, 0.7, 3.2), Color(0.51, 0.14, 0.14))
+          	add_box(room_root, Vector3(2.5, 0.45, -2.2), Vector3(2.2, 0.9, 1.1), Color(0.37, 0.23, 0.12))
+          	add_box(room_root, Vector3(2.5, 1.15, -2.2), Vector3(0.75, 0.6, 0.6), Color(0.18, 0.18, 0.20))
+          	btn_story = add_poster(room_root, Vector3(-1.8, 1.8, -3.85), Color(0.16, 0.58, 0.29), "START STORY\n(THE TUTORIAL)\n[RECOMMENDED]")
+          	btn_freeplay = add_poster(room_root, Vector3(0.0, 1.8, -3.85), Color(0.18, 0.43, 0.72), "FREE PLAY\n(Better after\nStory Mode)")
+          	btn_settings = add_poster(room_root, Vector3(1.8, 1.8, -3.85), Color(0.76, 0.45, 0.14), "SETTINGS\nHaptics: HIGH\n[Shoot to Toggle]")
+
+          func add_poster(parent: Node3D, pos: Vector3, col: Color, txt: String) -> StaticBody3D:
+var sb = add_box(parent, pos, Vector3(1.5, 1.1, 0.1), col)
+var lbl = Label3D.new()
+lbl.text = txt
+lbl.position = Vector3(0, 0, 0.06)
+lbl.pixel_size = 0.004
+lbl.font_size = 32
+sb.add_child(lbl)
+return sb
+func build_nyc_city() -> void:
+city_root = Node3D.new()
+city_root.visible = false
+add_child(city_root)
+var env = WorldEnvironment.new()
+var e = Environment.new()
+e.background_mode = Environment.BG_COLOR
+e.background_color = Color(0.07, 0.09, 0.16)
+env.environment = e
+city_root.add_child(env)
+var sun = DirectionalLight3D.new()
+sun.rotation_degrees = Vector3(-55, 30, 0)
+add_child(sun)
+add_box(city_root, Vector3(0, -0.5, 0), Vector3(400, 1, 400), Color(0.86, 0.88, 0.92))
+for x in range(-120, 121, 35):
+for z in range(-120, 121, 35):
+if abs(x) < 20 and abs(z) < 20:
+continue
+var h = randf_range(35.0, 95.0)
+add_box(city_root, Vector3(x, h * 0.5, z), Vector3(18, h, 18), Color(0.16, 0.19, 0.26))
+func add_box(parent: Node3D, pos: Vector3, sz: Vector3, col: Color) -> StaticBody3D:
+var sb = StaticBody3D.new()
+sb.position = pos
+parent.add_child(sb)
+var mi = MeshInstance3D.new()
+var bm = BoxMesh.new()
+bm.size = sz
+mi.mesh = bm
+var mat = StandardMaterial3D.new()
+mat.albedo_color = col
+mi.material_override = mat
+sb.add_child(mi)
+var cs = CollisionShape3D.new()
+var bs = BoxShape3D.new()
+bs.size = sz
+cs.shape = bs
+sb.add_child(cs)
+return sb
+func enter_peters_room() -> void:
+game_mode = "ROOM"
+clear_targets()
+room_root.visible = true
+city_root.visible = false
+player_rig.position = Vector3(0, 0, 1.5)
+player_vel = Vector3.ZERO
+on_wall = false
+notice_label.text = "PETER VINTAGE ROOM: Shoot a Wall Poster with your Web!"
+func start_free_play() -> void:
+game_mode = "FREEPLAY"
+clear_targets()
+room_root.visible = false
+city_root.visible = true
+player_rig.position = Vector3(0, 28, 0)
+player_vel = Vector3.ZERO
+notice_label.text = "FREE PLAY - Tip: Better to finish Story Mode first!" if not story_completed else "FREE PLAY"
+func start_story(chapter: int) -> void:
+game_mode = "STORY"
+room_root.visible = false
+city_root.visible = true
+current_story = chapter
+story_score = 0
+player_vel = Vector3.ZERO
+clear_targets()
+notice_label.text = ""
+if chapter == 1:
+story_goal = 4
+player_rig.position = Vector3(0, 4, 0)
+for p in [Vector3(0, 12, -25), Vector3(18, 18, -35), Vector3(-18, 22, -40), Vector3(0, 28, -55)]:
+story_targets.append(add_box(city_root, p, Vector3(2.5, 2.5, 2.5), Color.CYAN))
+elif chapter == 2:
+story_goal = 5
+player_rig.position = Vector3(0, 18, 20)
+for i in range(5):
+var car = add_box(city_root, Vector3([-6, 0, 6][i % 3], 1.2, -i * 28), Vector3(3.2, 2.0, 5.5), Color.ORANGE)
+car.set_meta("speed", randf_range(14.0, 22.0))
+story_targets.append(car)
+elif chapter == 3:
+story_goal = 4
+player_rig.position = Vector3(0, 38, 0)
+for p in [Vector3(35, 55, -35), Vector3(-40, 65, -30), Vector3(35, 70, 40), Vector3(-35, 60, 35)]:
+story_targets.append(add_box(city_root, p, Vector3(5.0, 5.0, 1.5), Color.MAGENTA))
+func clear_targets() -> void:
+for t in story_targets:
+if is_instance_valid(t):
+t.queue_free()
+story_targets.clear()
+func switch_suit() -> void:
+suit_idx = (suit_idx + 1) % suits.size()
+var s = suits[suit_idx]
+for side in ["left", "right"]:
+hand_visuals[side]["palm_mat"].albedo_color = s["hand"]
+hand_visuals[side]["cuff_mat"].albedo_color = s["cuff"]
+web_meshes[side].material_override.albedo_color = s["web"]
+pulse_haptic("left", 0.8, 0.15)
+pulse_haptic("right", 0.8, 0.15)
+func _on_button_pressed(side: String, button: String) -> void:
+if button == "trigger_click":
+shoot_web(side)
+elif button == "ax_button":
+super_jump()
+elif button == "by_button":
+switch_suit()
+func _on_button_released(side: String, button: String) -> void:
+if button == "trigger_click":
+web_active[side] = false
+web_meshes[side].visible = false
+func super_jump() -> void:
+if game_mode == "ROOM":
+return
+if on_wall:
+on_wall = false
+player_vel = wall_normal * 22.0 + Vector3(0, 22.0, 0)
+pulse_haptic("left", 0.9, 0.15)
+pulse_haptic("right", 0.9, 0.15)
+elif grounded or player_rig.position.y < 2.0:
+player_vel.y = 25.0
+grounded = false
+pulse_haptic("left", 0.7, 0.12)
+pulse_haptic("right", 0.7, 0.12)
+func raycast_hand(side: String) -> Dictionary:
+var ctrl = left_ctrl if side == "left" else right_ctrl
+var origin = ctrl.global_position
+var dir = -ctrl.global_transform.basis.z
+var dist = 12.0 if game_mode == "ROOM" else 115.0
+var query = PhysicsRayQueryParameters3D.create(origin, origin + dir * dist)
+return get_world_3d().direct_space_state.intersect_ray(query)
+func shoot_web(side: String) -> void:
+var hit = raycast_hand(side)
+if hit.is_empty():
+return
+pulse_haptic(side, 0.7, 0.12)
+var collider = hit["collider"]
+if game_mode == "ROOM":
+if collider == btn_story:
+start_story(1)
+elif collider == btn_freeplay:
+start_free_play()
+elif collider == btn_settings:
+haptic_strength = 0.0 if haptic_strength > 0.5 else 1.0
+var lbl = btn_settings.get_child(2) as Label3D
+lbl.text = "SETTINGS\nHaptics: " + ("HIGH" if haptic_strength > 0 else "OFF") + "\n[Shoot to Toggle]"
+return
+if game_mode == "STORY" and collider in story_targets:
+story_targets.erase(collider)
+collider.queue_free()
+story_score += 1
+pulse_haptic(side, 1.0, 0.2)
+if story_score >= story_goal:
+if current_story < 3:
+start_story(current_story + 1)
+else:
+story_completed = true
+enter_peters_room()
+return
+on_wall = false
+web_active[side] = true
+grapple_point[side] = hit["position"]
+rope_length[side] = player_rig.position.distance_to(hit["position"]) * 0.92
+web_meshes[side].visible = true
+func check_wall_climb() -> void:
+if game_mode == "ROOM" or web_active["left"] or web_active["right"]:
+on_wall = false
+return
+var space = get_world_3d().direct_space_state
+var origin = player_rig.position + Vector3(0, 1.0, 0)
+for dir in [Vector3.FORWARD, Vector3.BACK, Vector3.LEFT, Vector3.RIGHT]:
+var q = PhysicsRayQueryParameters3D.create(origin, origin + dir * 0.85)
+var h = space.intersect_ray(q)
+if not h.is_empty() and player_rig.position.y > 1.5:
+on_wall = true
+wall_normal = h["normal"]
+return
+on_wall = false
+func _physics_process(delta: float) -> void:
+var move_vec = left_ctrl.get_vector2("primary")
+var turn_x = right_ctrl.get_vector2("primary").x
+player_rig.rotate_y(-turn_x * 2.2 * delta)
+var forward_dir = -head_cam.global_transform.basis.z
+forward_dir.y = 0
+forward_dir = forward_dir.normalized()
+var right_dir = head_cam.global_transform.basis.x
+right_dir.y = 0
+right_dir = right_dir.normalized()
+var wish_dir = (forward_dir * move_vec.y + right_dir * move_vec.x).normalized()
+for side in ["left", "right"]:
+var ctrl = left_ctrl if side == "left" else right_ctrl
+var grip = ctrl.get_float("grip") > 0.6
+var fingers = hand_visuals[side]["fingers"]
+for fname in fingers:
+var target_deg = 15.0
+if grip:
+target_deg = -95.0
+elif web_active[side]:
+target_deg = -105.0 if (fname == "middle" or fname == "ring") else -5.0
+fingers[fname].rotation_degrees.x = lerpf(fingers[fname].rotation_degrees.x, target_deg, delta * 18.0)
+var hit = raycast_hand(side)
+if not hit.is_empty() and not web_active[side]:
+reticles[side].visible = true
+reticles[side].global_position = hit["position"]
+else:
+reticles[side].visible = false
+if game_mode == "ROOM":
+player_rig.position += wish_dir * 3.5 * delta
+player_rig.position.x = clampf(player_rig.position.x, -3.3, 3.3)
+player_rig.position.z = clampf(player_rig.position.z, -3.3, 3.3)
+else:
+if game_mode == "STORY" and current_story == 2:
+for car in story_targets:
+car.position.z += car.get_meta("speed") * delta
+if car.position.z > 140.0:
+car.position.z = -140.0
+elif game_mode == "STORY" and current_story == 3:
+for rift in story_targets:
+rift.rotation_degrees.z += 90.0 * delta
+check_wall_climb()
+var boost = suits[suit_idx]["boost"]
+if on_wall:
+player_vel = Vector3(0, move_vec.y * 14.0, 0) + right_dir * (move_vec.x * 8.0)
+else:
+player_vel.y += gravity * delta
+player_vel += wish_dir * 16.0 * delta
+var left_grip = left_ctrl.get_float("grip") > 0.6
+var right_grip = right_ctrl.get_float("grip") > 0.6
+if web_active["left"] and web_active["right"] and left_grip and right_grip:
+var mid_anchor = (grapple_point["left"] + grapple_point["right"]) * 0.5
+var sling_dir = (mid_anchor - player_rig.position).normalized()
+player_vel += sling_dir * (boost * 2.6) * delta
+for side in ["left", "right"]:
+var ctrl = left_ctrl if side == "left" else right_ctrl
+if web_active[side]:
+var to_anchor = grapple_point[side] - player_rig.position
+var dist = to_anchor.length()
+var pull_dir = to_anchor.normalized()
+var grip = left_grip if side == "left" else right_grip
+if grip:
+rope_length[side] = maxf(3.0, rope_length[side] - 28.0 * delta)
+player_vel += pull_dir * (boost * 1.6) * delta
+elif dist > rope_length[side]:
+var stretch = dist - rope_length[side]
+var radial = player_vel.dot(pull_dir)
+if radial < 0.0:
+player_vel -= pull_dir * radial
+player_vel += pull_dir * (stretch * (player_mass * 0.45)) * delta
+var fwd = Vector3(pull_dir.x, 0, pull_dir.z).normalized()
+player_vel += fwd * (boost * 0.42) * delta
+var start_p = ctrl.global_position
+var end_p = grapple_point[side]
+web_meshes[side].global_position = (start_p + end_p) * 0.5
+web_meshes[side].look_at(end_p, Vector3.UP)
+web_meshes[side].rotate_object_local(Vector3.RIGHT, PI * 0.5)
+web_meshes[side].scale = Vector3(1, start_p.distance_to(end_p), 1)
+player_vel *= (1.0 - (0.35 / player_mass))
+player_rig.position += player_vel * delta
+if player_rig.position.y <= 0.0:
+player_rig.position.y = 0.0
+grounded = true
+on_wall = false
+if player_vel.y < 0.0:
+player_vel.y = 0.0
+else:
+grounded = false
+if game_mode == "ROOM":
+hud_label.text = "PETER VINTAGE ROOM | Suit: " + suits[suit_idx]["name"]
+elif game_mode == "FREEPLAY":
+var state_txt = "WALL-CRAWLING" if on_wall else "SWINGING"
+hud_label.text = "FREE PLAY (" + state_txt + ") | Suit: " + suits[suit_idx]["name"]
+else:
+var names = {1: "STORY 1: THE TUTORIAL", 2: "STORY 2: THE TRAFFIC", 3: "STORY 3: THE MULTIVERSE"}
+hud_label.text = names[current_story] + " (" + str(story_score) + "/" + str(story_goal) + ")"
+EOF
+- name: Build & Upload Meta Quest APK
+run: |
+mkdir -p ~/.android build
+keytool -genkey -v -keystore ~/.android/debug.keystore -storepass android -alias androiddebugkey -keypass android -keyalg RSA -keysize 2048 -validity 10000 -dname "CN=Android Debug,O=Android,C=US"
+godot --headless --verbose --export-release "Meta Quest APK" build/SpiderMan_NoWayHome_VR.apk
+- name: Upload Meta Quest APK Artifact
+uses: actions/upload-artifact@v5
+with:
+name: SpiderMan-NoWayHome-VR-Meta-Quest-APK
+path: build/SpiderMan_NoWayHome_VR.apk
